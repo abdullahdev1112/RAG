@@ -1,0 +1,240 @@
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                    RAG PIPELINE - SEQUENCE DIAGRAM                           ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+┌─────────┐    ┌──────────┐    ┌─────────┐    ┌──────────┐    ┌─────────┐
+│  USER   │    │  APP.PY  │    │   PDFs  │    │ CHROMA  │    │ OLLAMA │
+└────┬────┘    └────┬─────┘    └────┬────┘    └────┬─────┘    └────┬────┘
+     │              │                │              │              │
+     │   START      │                │              │              │
+     ├─────────────>│                │              │              │
+     │              │                │              │              │
+     │              │  Load PDFs     │              │              │
+     │              ├───────────────>│              │              │
+     │              │                │              │              │
+     │              │  Extract Text  │              │              │
+     │              │  (PyMuPDF)     │              │              │
+     │              │<───────────────┤              │              │
+     │              │                │              │              │
+     │              │  Clean Text    │              │              │
+     │              │  (Sanitize)    │              │              │
+     │              │  ┌─────────────────────────────┐            │
+     │              │  │ • Normalize whitespace      │            │
+     │              │  │ • Fix hyphen breaks         │            │
+     │              │  │ • Remove page numbers       │            │
+     │              │  │ • Sentence boundaries      │            │
+     │              │  └─────────────────────────────┘            │
+     │              │                │              │              │
+     │              │  Chunk Text     │              │              │
+     │              │  (700 tokens)   │              │              │
+     │              │  ┌─────────────────────────────┐            │
+     │              │  │ • Split by paragraphs       │            │
+     │              │  │ • 120 token overlap        │            │
+     │              │  │ • Preserve metadata        │            │
+     │              │  └─────────────────────────────┘            │
+     │              │                │              │              │
+     │              │  Generate      │              │              │
+     │              │  Embeddings    │              │              │
+     │              │  (MiniLM-L6)   │              │              │
+     │              │  ┌─────────────────────────────┐            │
+     │              │  │ • 384-dim vectors          │            │
+     │              │  │ • Semantic representation  │            │
+     │              │  └─────────────────────────────┘            │
+     │              │                │              │              │
+     │              │  Store Vectors │              │              │
+     │              ├──────────────────────────────>│              │
+     │              │  (ChromaDB)    │              │              │
+     │              │                │              │              │
+     │              │<───────────────┼──────────────┤              │
+     │              │  Index Saved   │              │              │
+     │              │                │              │              │
+     │              │                │              │              │
+     │   Question   │                │              │              │
+     │ "What is     │                │              │              │
+     │  Hiroshi?"   │                │              │              │
+     ├─────────────>│                │              │              │
+     │              │                │              │              │
+     │              │  Embed Question│              │              │
+     │              │  ┌─────────────────────────────┐            │
+     │              │  │ Convert to vector           │            │
+     │              │  └─────────────────────────────┘            │
+     │              │                │              │              │
+     │              │  Search DB     │              │              │
+     │              ├──────────────────────────────>│              │
+     │              │  (similarity)  │              │              │
+     │              │                │              │              │
+     │              │<───────────────┼──────────────┤              │
+     │              │  Top 3 Chunks  │              │              │
+     │              │  ┌─────────────────────────────┐            │
+     │              │  │ [Hiroshi.pdf | Page 5]     │            │
+     │              │  │ [Bridge.pdf | Page 2]      │            │
+     │              │  │ [Hiroshi.pdf | Page 12]    │            │
+     │              │  └─────────────────────────────┘            │
+     │              │                │              │              │
+     │              │  Format Context│              │              │
+     │              │  (Add citations)│              │              │
+     │              │                │              │              │
+     │              │  Build Prompt  │              │              │
+     │              │  ┌─────────────────────────────┐            │
+     │              │  │ Context + Question         │            │
+     │              │  │ + Instructions             │            │
+     │              │  └─────────────────────────────┘            │
+     │              │                │              │              │
+     │              │  Generate      │              │              │
+     │              │  Answer        │              │              │
+     │              ├─────────────────────────────────────────────>│
+     │              │                │              │              │
+     │              │<─────────────────────────────────────────────┤
+     │              │  Answer Text   │              │              │
+     │              │                │              │              │
+     │<─────────────┤                │              │              │
+     │  Display     │                │              │              │
+     │  Answer      │                │              │              │
+     │  (with       │                │              │              │
+     │  citations)  │                │              │              │
+     │              │                │              │              │
+
+
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                         DETAILED STAGE BREAKDOWN                              ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+STAGE 1: DATA INGESTION
+─────────────────────────────────────────────────────────────────────────────
+Input:  PDF files in data/ folder
+        ├─ Bridge documentation.pdf
+        └─ Hiroshi Studio ENG.pdf
+
+Process:
+  for each PDF:
+    ├─ Open with PyMuPDF (fitz)
+    ├─ Extract text from each page
+    └─ Create Document objects
+
+Output: 148 Document objects
+        ├─ page_content: extracted text
+        └─ metadata: {source, page}
+
+
+STAGE 2: TEXT SANITIZATION
+─────────────────────────────────────────────────────────────────────────────
+Input:  Raw extracted text
+        "The    tax    rate    is    18%    as    per 
+         Section 12(3) of the Income Tax Ordinance.This applies 
+         to all tax-
+         able services..."
+
+Process:
+  clean_text() function:
+    ├─ Normalize whitespace: "The tax rate is 18%..."
+    ├─ Fix hyphen breaks: "taxable services..."
+    ├─ Remove page numbers: "Page 1" → ""
+    ├─ Fix newlines: "\n\n\n" → "\n\n"
+    └─ Sentence boundaries: "Ordinance.This" → "Ordinance. This"
+
+Output: Clean, legally-safe text
+        "The tax rate is 18% as per Section 12(3) of the Income 
+         Tax Ordinance. This applies to all taxable services..."
+
+
+STAGE 3: CHUNKING
+─────────────────────────────────────────────────────────────────────────────
+Input:  148 clean documents
+
+Process:
+  RecursiveCharacterTextSplitter:
+    ├─ Try split by: "\n\n" (paragraphs)
+    ├─ If too large: Try "\n" (lines)
+    ├─ If too large: Try ". " (sentences)
+    ├─ Chunk size: 700 tokens
+    └─ Overlap: 120 tokens
+
+Output: 263 chunks
+        ├─ Bridge documentation.pdf: 184 chunks
+        └─ Hiroshi Studio ENG.pdf: 79 chunks
+
+
+STAGE 4: EMBEDDING GENERATION
+─────────────────────────────────────────────────────────────────────────────
+Input:  263 text chunks
+
+Process:
+  HuggingFaceEmbeddings (MiniLM-L6-v2):
+    ├─ Convert each chunk to vector
+    └─ 384-dimensional embedding
+
+Output: 263 vectors
+        [0.23, -0.45, 0.12, ..., 0.89] (384 dims each)
+
+
+STAGE 5: VECTOR STORAGE
+─────────────────────────────────────────────────────────────────────────────
+Input:  263 chunks + 263 embeddings
+
+Process:
+  ChromaDB.from_documents():
+    ├─ Store vectors
+    ├─ Store metadata
+    └─ Build search index
+
+Output: Persistent database (chroma_db/)
+        ├─ Survives restarts
+        └─ Fast similarity search
+
+
+STAGE 6: RETRIEVAL
+─────────────────────────────────────────────────────────────────────────────
+Input:  User question: "What is Hiroshi Studio?"
+
+Process:
+  1. Embed question → Vector
+  2. ChromaDB.similarity_search(query, k=3)
+     ├─ Compare with all 263 vectors
+     ├─ Calculate cosine similarity
+     └─ Return top 3 matches
+
+Output: 3 most relevant chunks
+        ├─ [Hiroshi.pdf | Page 5] (score: 0.89)
+        ├─ [Hiroshi.pdf | Page 12] (score: 0.85)
+        └─ [Bridge.pdf | Page 2] (score: 0.72)
+
+
+STAGE 7: GENERATION
+─────────────────────────────────────────────────────────────────────────────
+Input:  3 retrieved chunks + Question
+
+Process:
+  1. Format chunks with citations
+  2. Build prompt:
+     "Context: [chunks with sources]
+      Question: What is Hiroshi Studio?
+      Answer:"
+  3. Ollama (Llama 3.2 3B):
+     ├─ temperature=0.1 (precise)
+     ├─ num_predict=512 (max tokens)
+     └─ Generate answer
+
+Output: Grounded answer
+        "Based on the provided documents, Hiroshi Studio is a 
+         creative agency that specializes in... 
+         [Source: Hiroshi Studio ENG.pdf | Page 5]"
+
+
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                           DATA FLOW SUMMARY                                  ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+PDF Files (2)
+    ↓
+148 Pages (raw text)
+    ↓
+148 Pages (cleaned text)
+    ↓
+263 Chunks (700 tokens each)
+    ↓
+263 Vectors (384 dimensions)
+    ↓
+ChromaDB Index (persistent)
+    ↓
+Query → Top 3 Chunks → LLM → Answer
+
