@@ -1,6 +1,7 @@
 import streamlit as st
 import sys
 import os
+import shutil
 from pathlib import Path
 
 # Add parent directory to path to import from app.py
@@ -23,67 +24,104 @@ import hashlib
 from typing import List, Set, Optional
 import time
 
-# Page configuration
+# Page configuration - ChatGPT style
 st.set_page_config(
     page_title="RAG Document Assistant",
-    page_icon="📚",
+    page_icon="💬",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# Custom CSS for beautiful UI
+# ChatGPT-style CSS
 st.markdown("""
     <style>
-    .main-header {
-        font-size: 3rem;
-        font-weight: 700;
-        background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        text-align: center;
-        margin-bottom: 1rem;
+    /* Main container */
+    .main .block-container {
+        padding-top: 2rem;
+        padding-bottom: 2rem;
+        max-width: 1200px;
     }
-    .sub-header {
-        text-align: center;
-        color: #666;
-        margin-bottom: 2rem;
-    }
-    .answer-container {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    
+    /* Chat messages */
+    .chat-message {
         padding: 1.5rem;
-        border-radius: 10px;
-        color: white;
-        margin: 1rem 0;
-        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+        border-radius: 0.5rem;
+        margin-bottom: 1rem;
+        display: flex;
+        align-items: flex-start;
     }
-    .source-badge {
-        display: inline-block;
-        background: rgba(255, 255, 255, 0.2);
-        padding: 0.3rem 0.8rem;
-        border-radius: 20px;
-        font-size: 0.85rem;
-        margin: 0.2rem;
+    
+    .user-message {
+        background-color: #f0f2f6;
+        margin-left: 20%;
     }
+    
+    .assistant-message {
+        background-color: #ffffff;
+        border: 1px solid #e5e7eb;
+        margin-right: 20%;
+    }
+    
+    /* Input area - fixed at bottom */
+    .stTextInput>div>div>input {
+        border-radius: 25px;
+        padding: 0.75rem 1.5rem;
+        font-size: 1rem;
+    }
+    
+    /* Button styling */
     .stButton>button {
-        width: 100%;
-        background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
-        color: white;
-        font-weight: 600;
-        border: none;
-        border-radius: 10px;
-        padding: 0.75rem;
-        transition: all 0.3s ease;
+        border-radius: 25px;
+        padding: 0.5rem 1.5rem;
+        font-weight: 500;
     }
-    .stButton>button:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 4px 12px rgba(102, 126, 234, 0.4);
+    
+    /* Sidebar */
+    .css-1d391kg {
+        padding-top: 2rem;
     }
-    .info-box {
-        background: #f0f2f6;
+    
+    /* Hide Streamlit branding */
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header {visibility: hidden;}
+    
+    /* Scrollable chat container */
+    .chat-container {
+        height: calc(100vh - 200px);
+        overflow-y: auto;
         padding: 1rem;
-        border-radius: 8px;
-        border-left: 4px solid #667eea;
-        margin: 1rem 0;
+    }
+    
+    /* File upload area */
+    .uploaded-file {
+        padding: 0.5rem;
+        margin: 0.5rem 0;
+        background: #f0f2f6;
+        border-radius: 0.5rem;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+    
+    /* Document selection checkbox */
+    .document-item {
+        padding: 0.75rem;
+        margin: 0.5rem 0;
+        background: #f9fafb;
+        border-radius: 0.5rem;
+        border: 2px solid #e5e7eb;
+        transition: all 0.2s;
+    }
+    
+    .document-item:hover {
+        border-color: #667eea;
+        background: #f3f4f6;
+    }
+    
+    .document-item.selected {
+        border-color: #667eea;
+        background: #eef2ff;
     }
     </style>
 """, unsafe_allow_html=True)
@@ -96,6 +134,19 @@ CHUNK_OVERLAP = 120
 MAX_RETRIEVAL_CHUNKS = 5
 CHROMA_DB_PATH = "chroma_db"
 
+# Initialize session state
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
+
+if "selected_documents" not in st.session_state:
+    st.session_state.selected_documents = set()
+
+if "uploaded_files" not in st.session_state:
+    st.session_state.uploaded_files = []
+
+if "needs_rebuild" not in st.session_state:
+    st.session_state.needs_rebuild = False
+
 # Initialize spaCy
 @st.cache_resource
 def init_spacy():
@@ -107,7 +158,7 @@ def init_spacy():
 
 nlp, spacy_available = init_spacy()
 
-# Helper functions (same as app.py)
+# Helper functions
 def clean_text(text: str) -> str:
     """Minimal, legally-safe text cleaning."""
     text = re.sub(r'\s+', ' ', text)
@@ -188,6 +239,40 @@ def deduplicate_chunks(chunks: List[Document], verbose: bool = False) -> List[Do
     
     return unique_chunks
 
+def process_uploaded_file(uploaded_file) -> bool:
+    """Process and save uploaded file."""
+    try:
+        # Ensure data directory exists
+        os.makedirs(DATA_DIR, exist_ok=True)
+        
+        # Save file
+        file_path = os.path.join(DATA_DIR, uploaded_file.name)
+        with open(file_path, "wb") as f:
+            f.write(uploaded_file.getbuffer())
+        
+        return True
+    except Exception as e:
+        st.error(f"Error saving file: {e}")
+        return False
+
+def get_available_documents():
+    """Get list of available documents in data directory."""
+    if not os.path.exists(DATA_DIR):
+        return []
+    
+    documents = []
+    for file in os.listdir(DATA_DIR):
+        if file.endswith((".pdf", ".csv")):
+            file_path = os.path.join(DATA_DIR, file)
+            file_size = os.path.getsize(file_path) / (1024 * 1024)  # MB
+            file_type = "PDF" if file.endswith(".pdf") else "CSV"
+            documents.append({
+                "name": file,
+                "type": file_type,
+                "size": f"{file_size:.2f} MB"
+            })
+    return documents
+
 # Initialize RAG system
 @st.cache_resource
 def initialize_rag_system(rebuild_index: bool = False):
@@ -199,7 +284,7 @@ def initialize_rag_system(rebuild_index: bool = False):
     
     if not os.path.exists(DATA_DIR):
         os.makedirs(DATA_DIR, exist_ok=True)
-        return None, None, None, None, "No data directory found. Please add PDF or CSV files."
+        return None, None, None, None, "No data directory found."
     
     # Process PDF files
     for file in os.listdir(DATA_DIR):
@@ -260,15 +345,25 @@ def initialize_rag_system(rebuild_index: bool = False):
             persist_directory=CHROMA_DB_PATH
         )
     
-    # Retriever
+    # Retriever with document filtering
     class DeduplicatingRetriever:
-        def __init__(self, vectorstore, k: int = MAX_RETRIEVAL_CHUNKS):
+        def __init__(self, vectorstore, k: int = MAX_RETRIEVAL_CHUNKS, selected_sources: Optional[Set[str]] = None):
             self.vectorstore = vectorstore
             self.k = k
+            self.selected_sources = selected_sources
         
         def get_relevant_documents(self, query: str) -> List[Document]:
-            retrieved = self.vectorstore.similarity_search(query, k=self.k * 2)
+            # Retrieve more chunks initially
+            retrieved = self.vectorstore.similarity_search(query, k=self.k * 3)
+            
+            # Filter by selected documents if any are selected
+            if self.selected_sources and len(self.selected_sources) > 0:
+                retrieved = [doc for doc in retrieved if doc.metadata.get('source') in self.selected_sources]
+            
+            # Deduplicate
             unique_docs = deduplicate_chunks(retrieved, verbose=False)
+            
+            # Limit to k chunks
             return unique_docs[:self.k]
     
     retriever = DeduplicatingRetriever(vectorstore, k=MAX_RETRIEVAL_CHUNKS)
@@ -335,152 +430,239 @@ Provide a precise, comprehensive, and structured answer based on the context abo
         
         return "\n\n---\n\n".join(formatted)
     
-    def retrieve_and_format(query: str) -> str:
-        docs = retriever.get_relevant_documents(query)
+    def retrieve_and_format(query: str, selected_sources: Optional[Set[str]] = None) -> str:
+        # Create retriever with selected sources
+        temp_retriever = DeduplicatingRetriever(vectorstore, k=MAX_RETRIEVAL_CHUNKS, selected_sources=selected_sources)
+        docs = temp_retriever.get_relevant_documents(query)
         return format_docs(docs)
-    
-    rag_chain = (
-        {
-            "context": RunnableLambda(lambda query: retrieve_and_format(query)),
-            "question": RunnablePassthrough()
-        }
-        | prompt
-        | llm
-        | StrOutputParser()
-    )
     
     source_counts = Counter([chunk.metadata.get('source', 'Unknown') for chunk in chunks])
     
-    return rag_chain, retriever, vectorstore, source_counts, None
+    return vectorstore, llm, prompt, source_counts, None
 
 # Main UI
 def main():
-    # Header
-    st.markdown('<h1 class="main-header">📚 RAG Document Assistant</h1>', unsafe_allow_html=True)
-    st.markdown('<p class="sub-header">Ask questions about your PDF and CSV documents</p>', unsafe_allow_html=True)
-    
-    # Sidebar
+    # Sidebar - Document Management
     with st.sidebar:
-        st.header("⚙️ Settings")
-        rebuild_index = st.checkbox("Rebuild Index", value=False, help="Rebuild the vector database from scratch")
+        st.title("📚 Document Manager")
         
-        if st.button("🔄 Refresh System"):
-            st.cache_resource.clear()
-            st.rerun()
+        # File Upload Section
+        st.subheader("📤 Upload Documents")
+        uploaded_files = st.file_uploader(
+            "Upload PDF or CSV files",
+            type=["pdf", "csv"],
+            accept_multiple_files=True,
+            help="Upload PDF or CSV files to add to your knowledge base"
+        )
+        
+        if uploaded_files:
+            for uploaded_file in uploaded_files:
+                if process_uploaded_file(uploaded_file):
+                    st.success(f"✅ {uploaded_file.name} uploaded successfully!")
+                    st.session_state.needs_rebuild = True
+                    st.cache_resource.clear()
         
         st.markdown("---")
-        st.header("📊 System Info")
+        
+        # Document Selection Section
+        st.subheader("📋 Select Documents")
+        st.caption("Choose which documents to search (leave empty to search all)")
+        
+        available_docs = get_available_documents()
+        
+        if not available_docs:
+            st.info("No documents found. Upload files to get started.")
+        else:
+            # Select all / Deselect all buttons
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("Select All", use_container_width=True):
+                    st.session_state.selected_documents = {doc["name"] for doc in available_docs}
+                    st.rerun()
+            with col2:
+                if st.button("Clear All", use_container_width=True):
+                    st.session_state.selected_documents = set()
+                    st.rerun()
+            
+            # Document checkboxes
+            for doc in available_docs:
+                is_selected = doc["name"] in st.session_state.selected_documents
+                checkbox = st.checkbox(
+                    f"📄 {doc['name']} ({doc['type']})",
+                    value=is_selected,
+                    key=f"doc_{doc['name']}"
+                )
+                
+                if checkbox and doc["name"] not in st.session_state.selected_documents:
+                    st.session_state.selected_documents.add(doc["name"])
+                elif not checkbox and doc["name"] in st.session_state.selected_documents:
+                    st.session_state.selected_documents.remove(doc["name"])
+            
+            # Show selection count
+            if st.session_state.selected_documents:
+                st.info(f"🔍 Searching in {len(st.session_state.selected_documents)} selected document(s)")
+            else:
+                st.info("🔍 Searching in all documents")
+        
+        st.markdown("---")
+        
+        # System Status
+        st.subheader("⚙️ System Status")
         
         # Initialize system
-        with st.spinner("Initializing RAG system..."):
-            rag_chain, retriever, vectorstore, source_counts, error = initialize_rag_system(rebuild_index)
+        with st.spinner("Loading RAG system..."):
+            vectorstore, llm, prompt, source_counts, error = initialize_rag_system(
+                rebuild_index=st.session_state.needs_rebuild
+            )
         
         if error:
             st.error(error)
-            st.stop()
+        elif source_counts:
+            st.success("✅ System Ready")
+            st.caption(f"📊 {sum(source_counts.values())} chunks from {len(source_counts)} files")
         
-        if source_counts:
-            st.subheader("📁 Loaded Documents")
-            for source, count in source_counts.items():
-                st.write(f"📄 **{source}**: {count} chunks")
-    
-    # Main content area
-    col1, col2 = st.columns([3, 1])
-    
-    with col1:
-        # Query input
-        query = st.text_input(
-            "💬 Ask a question:",
-            placeholder="e.g., What is the architecture of Hiroshi?",
-            key="query_input"
-        )
-    
-    with col2:
-        st.write("")  # Spacing
-        submit_button = st.button("🔍 Search", type="primary", use_container_width=True)
-    
-    # Process query
-    if submit_button and query:
-        if not rag_chain:
-            st.error("RAG system not initialized. Please check the sidebar.")
-            st.stop()
-        
-        # Create columns for results
-        col_result, col_sources = st.columns([2, 1])
-        
-        # Retrieve documents once
-        with st.spinner("🔍 Searching documents and generating answer..."):
-            try:
-                # Retrieve documents
-                retrieved_docs = retriever.get_relevant_documents(query)
-                
-                with col_result:
-                    st.markdown("### 💡 Answer")
-                    
-                    # Generate answer
-                    start_time = time.time()
-                    answer = rag_chain.invoke(query)
-                    elapsed_time = time.time() - start_time
-                    
-                    # Display answer with beautiful formatting
-                    st.markdown("""
-                    <div class="answer-container">
-                    """, unsafe_allow_html=True)
-                    # Use st.markdown for proper markdown rendering
-                    st.markdown(answer)
-                    st.markdown("""
-                    </div>
-                    """, unsafe_allow_html=True)
-                    
-                    # Show performance metrics
-                    st.caption(f"⏱️ Generated in {elapsed_time:.2f}s | 📊 Used {len(retrieved_docs)} unique chunks")
-                
-                with col_sources:
-                    st.markdown("### 📚 Sources")
-                    seen_previews = set()
-                    
-                    for i, doc in enumerate(retrieved_docs, 1):
-                        source = doc.metadata.get('source', 'Unknown')
-                        file_type = doc.metadata.get('file_type', 'unknown')
-                        
-                        if file_type == "csv":
-                            row = doc.metadata.get('row', '?')
-                            location = f"Row {row}"
-                        else:
-                            page = doc.metadata.get('page', '?')
-                            location = f"Page {page}"
-                        
-                        preview = doc.page_content[:150].replace('\n', ' ')
-                        preview_key = f"{source}_{location}_{preview[:50]}"
-                        
-                        if preview_key not in seen_previews:
-                            seen_previews.add(preview_key)
-                            with st.expander(f"📄 {source} - {location}", expanded=False):
-                                st.markdown(f"**Source:** {source}  \n**Location:** {location}")
-                                st.markdown(f"**Preview:**  \n{preview}...")
-                    
-            except Exception as e:
-                st.error(f"❌ Error: {e}")
-                st.info("💡 Make sure Ollama is running: `ollama serve`")
-    
-    # Show example queries if no query entered
-    elif not query:
+        # Clear chat button
         st.markdown("---")
-        st.markdown("### 💡 Example Questions")
-        example_queries = [
-            "What is the architecture of Hiroshi?",
-            "Which currencies does Bridge support?",
-            "Explain the transaction processing flow",
-            "What are the security features?"
-        ]
+        if st.button("🗑️ Clear Chat History", use_container_width=True):
+            st.session_state.chat_history = []
+            st.rerun()
+    
+    # Main Chat Interface
+    st.title("💬 RAG Document Assistant")
+    st.caption("Ask questions about your documents. Select specific documents in the sidebar to narrow your search.")
+    
+    # Chat History Display
+    chat_container = st.container()
+    
+    with chat_container:
+        # Display chat history
+        for i, message in enumerate(st.session_state.chat_history):
+            if message["role"] == "user":
+                with st.chat_message("user"):
+                    st.write(message["content"])
+            else:
+                with st.chat_message("assistant"):
+                    st.markdown(message["content"])
+                    if "sources" in message:
+                        with st.expander("📚 Sources", expanded=False):
+                            for source in message["sources"]:
+                                st.caption(f"📄 {source}")
+    
+    # Input area at bottom
+    query = st.chat_input("Ask a question about your documents...")
+    
+    if query:
+        # Add user message to history
+        st.session_state.chat_history.append({
+            "role": "user",
+            "content": query
+        })
         
-        cols = st.columns(2)
-        for idx, example in enumerate(example_queries):
-            with cols[idx % 2]:
-                if st.button(f"💬 {example}", key=f"example_{idx}", use_container_width=True):
-                    st.session_state.query_input = example
-                    st.rerun()
+        # Display user message
+        with st.chat_message("user"):
+            st.write(query)
+        
+        # Generate response
+        with st.chat_message("assistant"):
+            with st.spinner("🔍 Searching documents and generating answer..."):
+                try:
+                    if not vectorstore or not llm or not prompt:
+                        st.error("System not initialized. Please check the sidebar.")
+                    else:
+                        # Create retriever with selected documents
+                        selected_sources = st.session_state.selected_documents if st.session_state.selected_documents else None
+                        
+                        class DeduplicatingRetriever:
+                            def __init__(self, vectorstore, k: int = MAX_RETRIEVAL_CHUNKS, selected_sources: Optional[Set[str]] = None):
+                                self.vectorstore = vectorstore
+                                self.k = k
+                                self.selected_sources = selected_sources
+                            
+                            def get_relevant_documents(self, query: str) -> List[Document]:
+                                retrieved = self.vectorstore.similarity_search(query, k=self.k * 3)
+                                if self.selected_sources and len(self.selected_sources) > 0:
+                                    retrieved = [doc for doc in retrieved if doc.metadata.get('source') in self.selected_sources]
+                                unique_docs = deduplicate_chunks(retrieved, verbose=False)
+                                return unique_docs[:self.k]
+                        
+                        retriever = DeduplicatingRetriever(vectorstore, k=MAX_RETRIEVAL_CHUNKS, selected_sources=selected_sources)
+                        
+                        # Retrieve documents
+                        retrieved_docs = retriever.get_relevant_documents(query)
+                        
+                        # Format documents
+                        def format_docs(docs: List[Document]) -> str:
+                            formatted = []
+                            total_length = 0
+                            seen_hashes: Set[str] = set()
+                            
+                            for doc in docs:
+                                chunk_hash = get_chunk_hash(doc)
+                                if chunk_hash in seen_hashes:
+                                    continue
+                                seen_hashes.add(chunk_hash)
+                                
+                                source = doc.metadata.get('source', 'Unknown')
+                                file_type = doc.metadata.get('file_type', 'unknown')
+                                
+                                if file_type == "csv":
+                                    row = doc.metadata.get('row', '?')
+                                    citation = f"[Source: {source} | Row {row}]"
+                                else:
+                                    page = doc.metadata.get('page', '?')
+                                    citation = f"[Source: {source} | Page {page}]"
+                                
+                                chunk_text = f"{citation}\n{doc.page_content}"
+                                chunk_tokens = len(chunk_text) // 4
+                                
+                                if total_length + chunk_tokens > MAX_CONTEXT_TOKENS:
+                                    break
+                                
+                                formatted.append(chunk_text)
+                                total_length += chunk_tokens
+                            
+                            if not formatted:
+                                return "No relevant context found."
+                            
+                            return "\n\n---\n\n".join(formatted)
+                        
+                        context = format_docs(retrieved_docs)
+                        
+                        # Generate answer
+                        start_time = time.time()
+                        formatted_prompt = prompt.format(context=context, question=query)
+                        answer = llm.invoke(formatted_prompt)
+                        elapsed_time = time.time() - start_time
+                        
+                        # Display answer
+                        st.markdown(answer)
+                        
+                        # Get unique sources
+                        sources = list(set([doc.metadata.get('source', 'Unknown') for doc in retrieved_docs]))
+                        
+                        # Show sources
+                        with st.expander("📚 Sources", expanded=False):
+                            for source in sources:
+                                st.caption(f"📄 {source}")
+                        
+                        st.caption(f"⏱️ Generated in {elapsed_time:.2f}s | 📊 Used {len(retrieved_docs)} chunks")
+                        
+                        # Add assistant message to history
+                        st.session_state.chat_history.append({
+                            "role": "assistant",
+                            "content": answer,
+                            "sources": sources
+                        })
+                        
+                except Exception as e:
+                    error_msg = f"❌ Error: {e}"
+                    st.error(error_msg)
+                    st.info("💡 Make sure Ollama is running: `ollama serve`")
+                    
+                    st.session_state.chat_history.append({
+                        "role": "assistant",
+                        "content": error_msg
+                    })
 
 if __name__ == "__main__":
     main()
-
